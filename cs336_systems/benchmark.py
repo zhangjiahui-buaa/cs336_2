@@ -23,6 +23,7 @@ class Arguments(argparse.Namespace):
     measurement_steps:int
     mode: str
     result_json: Path | None
+    mixed_precision: bool
 
 def synchronize(device: torch.device) -> None:
     if device.type == "cuda":
@@ -42,17 +43,18 @@ def timer(stats: list, device: torch.device):
         elapsed = timeit.default_timer() - start
         stats.append(elapsed)
 
-def run(steps: int, data: torch.Tensor, target: torch.Tensor, model: torch.nn.Module, optimizer: torch.optim.Optimizer, mode: str) -> tuple:
+def run(steps: int, data: torch.Tensor, target: torch.Tensor, model: torch.nn.Module, optimizer: torch.optim.Optimizer, mode: str, mixed_precision: bool) -> tuple:
     stats = []
     for i in range(steps):
         optimizer.zero_grad()
 
         with timer(stats, data.device):
-            output = model(data)
-            if mode == 'forward-only':
-                continue
-            
-            loss = cross_entropy(output, target)
+            with torch.autocast(device_type=data.device.type, dtype=torch.bfloat16, enabled=mixed_precision):
+                output = model(data)
+                if mode == 'forward-only':
+                    continue
+                
+                loss = cross_entropy(output, target)
             loss.backward()
             if mode == 'forward-and-backward':
                 continue
@@ -74,7 +76,7 @@ def main():
     parser.add_argument("--d-ff", type=int, default=3072)
     parser.add_argument("--num-layers", type=int, default=12)
     parser.add_argument("--num-heads", type=int, default=12)
-    parser.add_argument("--input-length", type=int, default=32)
+    parser.add_argument("--input-length", type=int, default=128)
     parser.add_argument("--warmup-steps", type=int, default=5)
     parser.add_argument("--measurement-steps", type=int, default=10)
     parser.add_argument("--result-json", type=Path, help="Optional machine-readable timing result")
@@ -84,8 +86,11 @@ def main():
         choices=("forward-only", "forward-and-backward", "forward-backward-and-optimizer"),
         default="forward-only",
     )
-    
-
+    parser.add_argument(
+        "--mixed-precision",
+        action="store_true",
+        help="Enable BF16 autocast",
+    )
     
     args = Arguments()
     parser.parse_args(namespace=args)
@@ -128,7 +133,7 @@ def main():
 
     # warmup
     if args.warmup_steps:
-        _ = run(args.warmup_steps, data, target, model, optimizer, args.mode)
+        _ = run(args.warmup_steps, data, target, model, optimizer, args.mode, args.mixed_precision)
     
     # measure
     # NVTX is used on CUDA; other devices run normally.
@@ -138,6 +143,10 @@ def main():
         else nullcontext()
     )
     with capture:
+        # Start recording memory history.
+        if device.type == "cuda":
+            torch.cuda.memory._record_memory_history(max_entries=1000000)
+
         avg, std = run(
             args.measurement_steps,
             data,
@@ -145,9 +154,15 @@ def main():
             model,
             optimizer,
             args.mode,
+            args.mixed_precision
         )
         synchronize(device)
         
+        if device.type == "cuda":
+            # Save a pickle file to be loaded by PyTorch's online tool.
+            torch.cuda.memory._dump_snapshot("memory_snapshot.pickle")
+            # Stop recording history.
+            torch.cuda.memory._record_memory_history(enabled=None)
     # print result 
     print(f"Timing over {args.measurement_steps} measured steps (warmup excluded):")
     print(f"  Mean: {avg * 1000:.3f} ms/step")
