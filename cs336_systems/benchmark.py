@@ -24,6 +24,8 @@ class Arguments(argparse.Namespace):
     mode: str
     result_json: Path | None
     mixed_precision: bool
+    profile_time: bool
+    profile_memory: bool
 
 def synchronize(device: torch.device) -> None:
     if device.type == "cuda":
@@ -91,6 +93,16 @@ def main():
         action="store_true",
         help="Enable BF16 autocast",
     )
+    parser.add_argument(
+        "--profile-time",
+        action="store_true",
+        help="profile time",
+    )
+    parser.add_argument(
+        "--profile-memory",
+        action="store_true",
+        help="profile memory",
+    )
     
     args = Arguments()
     parser.parse_args(namespace=args)
@@ -139,12 +151,12 @@ def main():
     # NVTX is used on CUDA; other devices run normally.
     capture = (
         torch.cuda.nvtx.range("measurement")
-        if device.type == "cuda"
+        if device.type == "cuda" and args.profile_time
         else nullcontext()
     )
     with capture:
         # Start recording memory history.
-        if device.type == "cuda":
+        if device.type == "cuda" and args.profile_memory:
             torch.cuda.memory._record_memory_history(max_entries=1000000)
 
         avg, std = run(
@@ -158,7 +170,7 @@ def main():
         )
         synchronize(device)
         
-        if device.type == "cuda":
+        if device.type == "cuda" and args.profile_memory:
             # Save a pickle file to be loaded by PyTorch's online tool.
             torch.cuda.memory._dump_snapshot("memory_snapshot.pickle")
             # Stop recording history.
