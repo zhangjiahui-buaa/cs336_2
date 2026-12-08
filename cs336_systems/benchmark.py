@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import statistics
 import timeit
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.optimizer import AdamW
 from cs336_basics.nn_utils import *
@@ -131,8 +131,23 @@ def main():
         _ = run(args.warmup_steps, data, target, model, optimizer, args.mode)
     
     # measure
-    avg, std = run(args.measurement_steps, data, target, model, optimizer, args.mode)     
-
+    # NVTX is used on CUDA; other devices run normally.
+    capture = (
+        torch.cuda.nvtx.range("measurement")
+        if device.type == "cuda"
+        else nullcontext()
+    )
+    with capture:
+        avg, std = run(
+            args.measurement_steps,
+            data,
+            target,
+            model,
+            optimizer,
+            args.mode,
+        )
+        synchronize(device)
+        
     # print result 
     print(f"Timing over {args.measurement_steps} measured steps (warmup excluded):")
     print(f"  Mean: {avg * 1000:.3f} ms/step")
